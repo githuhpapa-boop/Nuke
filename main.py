@@ -497,3 +497,266 @@ class VistaSesion(discord.ui.View):
             view=VistaSesion(self.sesion),
         )
         asyncio.create_task(caducar(self.sesion, TTL_INVITE_SEG))
+
+class ModalConfig(discord.ui.Modal):
+    def __init__(self, sesion):
+        super().__init__(title="Configura tu nuke", timeout=600)
+        self.sesion = sesion
+
+        self.server = discord.ui.TextInput(label="Nombre del servidor", max_length=100)
+        self.base = discord.ui.TextInput(label="Nombre base de los canales", max_length=80)
+        self.rol_base = discord.ui.TextInput(label="Nombre base de los roles", max_length=80)
+        for item in (self.server, self.base, self.rol_base):
+            self.add_item(item)
+
+    async def on_submit(self, interaction):
+        await interaction.response.defer()
+        self.sesion.cfg = {
+            "server": str(self.server.value).strip()[:100] or "nuked",
+            "base": limpiar_nombre(str(self.base.value), "canal"),
+            "rol_base": limpiar_nombre(str(self.rol_base.value), "rol"),
+        }
+        self.sesion.estado = "listo"
+        if self.sesion.tarea_ttl:
+            self.sesion.tarea_ttl.cancel()
+        await render(self.sesion)
+
+
+# ---------------------------------------------------------------- contraseña
+
+class ModalContrasena(discord.ui.Modal, title="Contraseña"):
+    def __init__(self, estado):
+        super().__init__(timeout=TTL_CODIGO_SEG)
+        self.estado = estado
+        self.campo = discord.ui.TextInput(label="Contraseña", min_length=4, max_length=8)
+        self.add_item(self.campo)
+
+    async def on_submit(self, interaction):
+        if interaction.user.id != self.estado.user_id:
+            return await interaction.response.send_message("No es tuya.", ephemeral=True)
+        if time.monotonic() > self.estado.expira:
+            return await interaction.response.send_message("Caducada, usa `/nuke` otra vez.", ephemeral=True)
+        if self.campo.value.strip().upper() != self.estado.codigo:
+            return await interaction.response.send_message("Contraseña incorrecta.", ephemeral=True)
+
+        user = interaction.user
+        CODIGOS.pop(user.id, None)
+        COOLDOWN[user.id] = time.monotonic() + COOLDOWN_SEG
+        await interaction.response.defer()
+
+        for token, vieja in list(SESIONES.items()):
+            if vieja.user_id == user.id:
+                SESIONES.pop(token, None)
+
+        sesion = Sesion(user.id)
+        SESIONES[sesion.token] = sesion
+
+        try:
+            sesion.dm = await user.send("Configura el nuke. Tienes 10 min.", view=VistaSesion(sesion))
+        except discord.HTTPException:
+            SESIONES.pop(sesion.token, None)
+            COOLDOWN.pop(user.id, None)
+            try:
+                await interaction.edit_original_response(
+                    content="Tienes los DMs cerrados. Ábrelos y usa `/nuke` otra vez.", embed=None, view=None
+                )
+            except discord.HTTPException:
+                pass
+            return
+
+        await render(sesion)
+        sesion.tarea_ttl = asyncio.create_task(caducar(sesion, TTL_SESION_SEG))
+
+        try:
+            await interaction.delete_original_response()
+        except discord.HTTPException:
+            pass
+
+
+class VistaCodigo(discord.ui.View):
+    def __init__(self, estado):
+        super().__init__(timeout=TTL_CODIGO_SEG)
+        self.estado = estado
+        b = discord.ui.Button(label="Escribir contraseña", style=discord.ButtonStyle.primary)
+        b.callback = self.abrir
+        self.add_item(b)
+
+    async def abrir(self, interaction):
+        if interaction.user.id != self.estado.user_id:
+            return await interaction.response.send_message("No es tuya.", ephemeral=True)
+        await interaction.response.send_modal(ModalContrasena(self.estado))
+
+
+# ---------------------------------------------------------------- comando
+
+@tree.command(name="nuke", description="Arrasa el servidor donde añadas el bot")
+@app_commands.guild_only()
+async def nuke(interaction):
+    user = interaction.user
+
+    if HUB_GUILD_ID and interaction.guild_id != HUB_GUILD_ID:
+        return await interaction.response.send_message(
+            f"Usa el comando en <#{HUB_GUILD_ID}>.", ephemeral=True
+        )
+
+    resta = cooldown_restante(user.id)
+    if resta:
+        return await interaction.response.send_message(
+            f"Espera **{resta // 60}m {resta % 60}s**.", ephemeral=True
+        )
+
+    viejo = CODIGOS.get(user.id)
+    if viejo and time.monotonic() < viejo.expira:
+        return await interaction.response.send_message(
+            "Ya tienes una contraseña activa, revisa el mensaje de arriba.", ephemeral=True
+        )
+
+    codigo = "".join(secrets.choice(ALFABETO) for _ in range(6))
+    estado = EstadoCodigo(user.id, codigo)
+    CODIGOS[user.id] = estado
+
+    embed = discord.Embed(
+        title="💥 Nuke",
+        description=(
+            "Pulsa el botón y escribe la contraseña para empezar.\n\n"
+            f"```{codigo}```\n"
+            f"Caduca en {TTL_CODIGO_SEG // 60} min. Solo tú puedes ver esto."
+        ),
+        colour=discord.Colour.dark_red(),
+    )
+    await interaction.response.send_message(embed=embed, view=VistaCodigo(estado), ephemeral=True)
+
+
+# ---------------------------------------------------------------- union
+
+async def confirmar_nuke(interaction, sesion, guild):
+    if guild.id in EN_CURSO:
+        return await interaction.response.send_message("Ese servidor ya está siendo nukeado.", ephemeral=True)
+    EN_CURSO.add(guild.id)
+    rep = Reporte(interaction.user)
+    await interaction.response.edit_message(content="💥 Nuke en marcha.", view=None)
+    await rep.iniciar(f"💥 Nuke iniciado en `{guild.name}`.")
+
+    try:
+        await asyncio.wait_for(nukear(guild, sesion.cfg, rep), TIMEOUT_NUKE)
+    except asyncio.TimeoutError:
+        await rep.update("❌ Superó el tiempo máximo.", forzar=True)
+    except Exception as e:
+        log.exception("fallo nuke")
+        await rep.update(f"❌ Interrumpido: `{e!r}`", forzar=True)
+    finally:
+        EN_CURSO.discard(guild.id)
+        BANCO.pop(guild.id, None)
+
+    if SALIR_AL_TERMINAR and guild.id != HUB_GUILD_ID:
+        await asyncio.sleep(20)
+        try:
+            await guild.leave()
+        except discord.HTTPException:
+            pass
+
+
+class VistaConfirmar(discord.ui.View):
+    def __init__(self, sesion, guild):
+        super().__init__(timeout=120)
+        self.sesion = sesion
+        self.guild = guild
+
+    @discord.ui.button(label="Nukear", style=discord.ButtonStyle.danger)
+    async def go(self, interaction, _):
+        if interaction.user.id != self.sesion.user_id:
+            return await interaction.response.send_message("No es tuyo.", ephemeral=True)
+        await confirmar_nuke(interaction, self.sesion, self.guild)
+
+    @discord.ui.button(label="Cancelar", style=discord.ButtonStyle.secondary)
+    async def no(self, interaction, _):
+        if interaction.user.id != self.sesion.user_id:
+            return await interaction.response.send_message("No es tuyo.", ephemeral=True)
+        await interaction.response.edit_message(content="Cancelado.", view=None)
+        if self.guild.id != HUB_GUILD_ID:
+            try:
+                await self.guild.leave()
+            except discord.HTTPException:
+                pass
+
+
+@bot.event
+async def on_guild_join(guild):
+    sesion = None
+    candidatas = [
+        s for s in SESIONES.values()
+        if s.estado == "invitando" and s.guild_id is None and time.monotonic() - s.creada < TTL_SESION_SEG
+    ]
+    if candidatas:
+        candidatas.sort(key=lambda s: s.creada, reverse=True)
+        sesion = next((s for s in candidatas if guild.owner_id == s.user_id), candidatas[0])
+
+    if not sesion:
+        if guild.system_channel:
+            try:
+                await guild.system_channel.send("Ejecuta `/nuke` aquí para arrasar este servidor.")
+            except discord.HTTPException:
+                pass
+        return
+
+    sesion.estado = "usado"
+    sesion.guild_id = guild.id
+    SESIONES.pop(sesion.token, None)
+    if sesion.tarea_ttl:
+        sesion.tarea_ttl.cancel()
+    await render(sesion)
+
+    if not guild.me.guild_permissions.administrator:
+        try:
+            await sesion.dm.channel.send("⚠️ Me añadiste sin **Administrador**. Dame el permiso y reintenta.")
+        except (discord.HTTPException, AttributeError):
+            pass
+        return
+
+    try:
+        await sesion.dm.channel.send(
+            f"Me añadiste a `{guild.name}`. ¿Lanzo el nuke?",
+            view=VistaConfirmar(sesion, guild),
+        )
+    except (discord.HTTPException, AttributeError):
+        pass
+
+
+# ---------------------------------------------------------------- eventos / web
+
+@bot.event
+async def on_ready():
+    log.info("Conectado como %s (%s)", bot.user, bot.user.id)
+
+
+async def health(_request):
+    return web.Response(text="ok")
+
+
+async def arrancar_web():
+    app = web.Application()
+    app.router.add_get("/", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    puerto = int(os.getenv("PORT", "8080"))
+    await web.TCPSite(runner, "0.0.0.0", puerto).start()
+    log.info("health en :%s", puerto)
+
+
+async def main():
+    if not TOKEN:
+        raise SystemExit("Falta NUKE_TOKEN (o DISCORD_TOKEN)")
+    async with bot:
+        await arrancar_web()
+        await bot.login(TOKEN)
+        if HUB_GUILD_ID:
+            hub = discord.Object(id=HUB_GUILD_ID)
+            tree.copy_global_to(guild=hub)
+            await tree.sync(guild=hub)
+        else:
+            await tree.sync()
+        await bot.connect()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
